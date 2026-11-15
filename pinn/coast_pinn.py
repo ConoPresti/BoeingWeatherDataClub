@@ -62,7 +62,7 @@ class PadWeather:
     P0: float            # pressure at pad [Pa]
     T0: float            # air temperature at pad [K]
     RH: float = 0.0      # relative humidity, 0-1
-    wind: tuple = (0.0, 0.0)   # (downrange, crossrange) wind [m/s]
+    wind: object = (0.0, 0.0)  # (downrange, crossrange) [m/s], or a WindProfile w(z)
 
     def virtual_T0(self) -> float:
         # Tetens saturation vapour pressure; humid air is LESS dense
@@ -86,6 +86,67 @@ def rho_torch(z, P0, Tv0):
     T = Tv0 + LAPSE * z
     P = P0 * (T / Tv0) ** (-G / (R_D * LAPSE))
     return P / (R_D * T)
+
+
+# --------------------------------------------------------------------------
+# Wind profile w(z) in the altimeter frame (goal 2)
+# --------------------------------------------------------------------------
+# The Blue Raven reports horizontal motion as downrange (DR) and crossrange (CR).
+# DR points along compass azimuth `frame_az`; CR points 90 degrees counter-clockwise of DR
+# (frame_az - 90). On 2026-03-01 frame_az ~ 288 deg, found from the GPS ground track and
+# confirmed by the HRRR wind direction and the parachute drift.
+
+def enu_to_frame(east, north, frame_az_deg):
+    """(east, north) components -> (DR, CR) components."""
+    a = np.radians(frame_az_deg)
+    b = np.radians(frame_az_deg - 90.0)
+    e, n = np.asarray(east, float), np.asarray(north, float)
+    return e * np.sin(a) + n * np.cos(a), e * np.sin(b) + n * np.cos(b)
+
+
+def frame_to_azimuth(dr, cr, frame_az_deg):
+    """Compass azimuth [deg] of a vector given in (DR, CR) components."""
+    return (frame_az_deg + np.degrees(np.arctan2(-np.asarray(cr), np.asarray(dr)))) % 360
+
+
+@dataclass
+class WindProfile:
+    """Piecewise-linear wind w(z) in the altimeter frame. z in m above the pad; constant
+    beyond the ends. Values are the direction the air moves TOWARD (ground-relative)."""
+    z: np.ndarray
+    w_dr: np.ndarray
+    w_cr: np.ndarray
+    source: str = ""
+
+    @classmethod
+    def from_enu(cls, z_agl, u_east, v_north, frame_az_deg, source=""):
+        o = np.argsort(np.asarray(z_agl, float))
+        dr, cr = enu_to_frame(np.asarray(u_east)[o], np.asarray(v_north)[o], frame_az_deg)
+        return cls(np.asarray(z_agl, float)[o], dr, cr, source)
+
+    @classmethod
+    def uniform(cls, w_dr, w_cr):
+        return cls(np.array([0.0, 1.0]), np.array([w_dr, w_dr], float), np.array([w_cr, w_cr], float), "uniform")
+
+    def __call__(self, z):
+        return np.interp(z, self.z, self.w_dr), np.interp(z, self.z, self.w_cr)
+
+    def torch_interp(self, z):
+        """Differentiable interpolation for the PINN. z: (N,1) tensor -> (wx, wy) each (N,1)."""
+        zg = torch.as_tensor(self.z, dtype=z.dtype)
+        vals = torch.as_tensor(np.stack([self.w_dr, self.w_cr], 1), dtype=z.dtype)
+        zc = z.squeeze(-1).clamp(zg[0], zg[-1])
+        i = torch.searchsorted(zg, zc.detach()).clamp(1, len(zg) - 1)
+        f = ((zc - zg[i - 1]) / (zg[i] - zg[i - 1]))[:, None]
+        w = vals[i - 1] + f * (vals[i] - vals[i - 1])
+        return w[:, :1], w[:, 1:2]
+
+
+def wind_at(wind, z):
+    """(w_dr, w_cr) at height z for a constant tuple or a WindProfile."""
+    if isinstance(wind, WindProfile):
+        return wind(z)
+    return wind[0], wind[1]
 
 
 # --------------------------------------------------------------------------
@@ -186,6 +247,36 @@ def load_altusmetrum(path, name="2026-02-14", T0_override=None, RH=0.0, t_coast_
     return Flight(name, c, PadWeather(P0, T0, RH), t_b, apo, notes, port_bias=False)
 
 
+def load_gps_tracker(path):
+    """Featherweight GPS tracker export (10 Hz). Returns t [s since launch detection],
+    east/north [m from the pad], z_agl [m], vz and vh [m/s]. The tracker's date stamp can be
+    wrong (3-1 reads Mar 02, 2-14 reads Feb 17); the time of day is fine."""
+    g = pd.read_excel(path)
+    i0 = g.index[g["Launch detection"] == True][0]
+    lat0, lon0 = g.loc[:i0, "LAT"].median(), g.loc[:i0, "LON"].median()
+    return pd.DataFrame({
+        "t": g["UNIXTIME"] - g.loc[i0, "UNIXTIME"],
+        "east": (g["LON"] - lon0) * 111320 * np.cos(np.radians(lat0)),
+        "north": (g["LAT"] - lat0) * 110540,
+        "z_agl": g["Altitude AGL"] * FT,
+        "vz": g["VERTV"] * FT,
+        "vh": g["HORZV"] * FT,
+    })
+
+
+def frame_azimuth_from_gps(fl: Flight, gps: pd.DataFrame) -> float:
+    """Compass azimuth of the altimeter's DR axis: match the inertial horizontal displacement
+    over the coast to the GPS displacement over the same window (CR = DR - 90 deg)."""
+    c = fl.coast
+    t0, t1 = c["t"].min(), c["t"].max()
+    d_dr = np.trapezoid(c["vx_meas"], c["t"])
+    d_cr = np.trapezoid(c["vy_meas"], c["t"])
+    e = np.interp([t0, t1], gps["t"], gps["east"])
+    n = np.interp([t0, t1], gps["t"], gps["north"])
+    az_gps = np.degrees(np.arctan2(e[1] - e[0], n[1] - n[0]))
+    return float((az_gps - np.degrees(np.arctan2(-d_cr, d_dr))) % 360)
+
+
 def coast_decel_check(fl: Flight, v_max=25.0, column="z"):
     """Physics sanity check. In a ballistic coast the vertical deceleration
     must be >= g. Fit a line to vz(t) over the slow, low-drag end of the coast.
@@ -234,7 +325,11 @@ class CoastPINN(nn.Module):
         self.raw_beta = nn.Parameter(torch.tensor(np.log(np.expm1(2e-4)), dtype=DT))
         # wind is stored in units of WIND_SCALE m/s so Adam (step ~lr) can move it by
         # tens of m/s; unscaled it stalls near its initial value.
-        self.raw_wind = nn.Parameter(torch.tensor(fl.pad.wind, dtype=DT) / self.WIND_SCALE,
+        self.profile = fl.pad.wind if isinstance(fl.pad.wind, WindProfile) else None
+        if self.profile is not None and learn_wind:
+            raise ValueError("A WindProfile is a fixed input: use learn_wind=False.")
+        w0 = (0.0, 0.0) if self.profile is not None else fl.pad.wind
+        self.raw_wind = nn.Parameter(torch.tensor(w0, dtype=DT) / self.WIND_SCALE,
                                      requires_grad=learn_wind)
         self.c_port = nn.Parameter(torch.tensor(0.0, dtype=DT), requires_grad=fl.port_bias)
         self.P0 = torch.tensor(fl.pad.P0, dtype=DT)
@@ -260,7 +355,11 @@ class CoastPINN(nn.Module):
         vz = d(z)
         az, ax, ay = d(vz), d(vx), d(vy)
         rho = rho_torch(z, self.P0, self.Tv0)
-        ux, uy = vx - self.wind[0], vy - self.wind[1]          # airspeed components
+        if self.profile is not None:
+            wx, wy = self.profile.torch_interp(z)
+        else:
+            wx, wy = self.wind[0], self.wind[1]
+        ux, uy = vx - wx, vy - wy                              # airspeed components
         Va2 = ux ** 2 + uy ** 2 + vz ** 2
         k = self.beta * rho * torch.sqrt(Va2 + 1e-9)
         r_z = (az + G + k * vz) / G
@@ -348,7 +447,9 @@ def train_pinn(fl: Flight, cfg: TrainConfig = TrainConfig(), learn_wind=True, ve
     if verbose:
         print(f"final       loss {L.item():.3e}  baro {L_z.item():.2e}  vel {L_v.item():.2e}  "
               f"phys {L_p.item():.2e}\n            beta {model.beta.item():.4e} m^2/kg  "
-              f"c_port {model.c_port.item():.3f}  wind {np.round(model.wind.detach().numpy(), 2)} m/s")
+              f"c_port {model.c_port.item():.3f}  wind " +
+              (f"profile ({model.profile.source})" if model.profile is not None
+               else f"{np.round(model.wind.detach().numpy(), 2)} m/s"))
     return model
 
 
@@ -377,11 +478,10 @@ def pinn_rmse(model: CoastPINN, fl: Flight):
 # Forward ODE: predict apogee under any weather
 # --------------------------------------------------------------------------
 def _rhs(beta, wx: PadWeather):
-    w = np.array([wx.wind[0], wx.wind[1]])
-
     def f(t, s):
         z, x, y, vx, vy, vz = s
-        u = np.array([vx - w[0], vy - w[1]])
+        w0, w1 = wind_at(wx.wind, max(z, 0.0))
+        u = np.array([vx - w0, vy - w1])
         Va = np.sqrt(u @ u + vz * vz)
         k = beta * rho_np(max(z, 0.0), wx) * Va
         return [vz, vx, vy, -k * u[0], -k * u[1], -G - k * vz]
@@ -416,7 +516,10 @@ def shooting_fit(fl: Flight, learn_wind=True):
     vz0 = c["vz_meas"].iloc[0] if has_vz else np.polyfit(t[:50], c["z"].to_numpy()[:50], 1)[0]
     vx0 = c["vx_meas"].iloc[0] if has_vh else 0.0
     vy0 = c["vy_meas"].iloc[0] if has_vh else 0.0
-    p0 = [np.log(2e-4), z0, vx0, vy0, vz0, fl.pad.wind[0], fl.pad.wind[1], 0.0]
+    if learn_wind and isinstance(fl.pad.wind, WindProfile):
+        raise ValueError("A WindProfile is a fixed input: use learn_wind=False.")
+    w_init = (0.0, 0.0) if isinstance(fl.pad.wind, WindProfile) else fl.pad.wind
+    p0 = [np.log(2e-4), z0, vx0, vy0, vz0, w_init[0], w_init[1], 0.0]
 
     def unpack(p):
         w = (p[5], p[6]) if learn_wind else fl.pad.wind
@@ -435,7 +538,8 @@ def shooting_fit(fl: Flight, learn_wind=True):
             return np.full(len(t) * 4, 1e3)
         _, w, cp = unpack(p)
         z, vx, vy, vz = sol.y[0], sol.y[3], sol.y[4], sol.y[5]
-        Va2 = (vx - w[0]) ** 2 + (vy - w[1]) ** 2 + vz ** 2
+        w0, w1 = wind_at(w, np.maximum(z, 0.0))
+        Va2 = (vx - w0) ** 2 + (vy - w1) ** 2 + vz ** 2
         r = [(z + cp * Va2 / (2 * G) - c["z"].to_numpy()) / s["z"]]
         if has_vz:
             r.append((vz - c["vz_meas"].to_numpy()) / s["vz"])
@@ -448,7 +552,7 @@ def shooting_fit(fl: Flight, learn_wind=True):
     beta, w, cp = unpack(p)
     r = resid(p)
     n = len(t)
-    out = dict(beta=beta, state0=(p[1], p[2], p[3], p[4]), wind=tuple(w), c_port=cp,
+    out = dict(beta=beta, state0=(p[1], p[2], p[3], p[4]), wind=w if isinstance(w, WindProfile) else tuple(w), c_port=cp,
                rmse_z=float(np.sqrt(np.mean((r[:n] * s["z"]) ** 2))), t0=t[0])
     k = n
     if has_vz:
@@ -459,8 +563,10 @@ def shooting_fit(fl: Flight, learn_wind=True):
     # 1-sigma parameter uncertainty from the Jacobian (residuals are sigma-normalised)
     try:
         J = res.jac
-        cov = np.linalg.inv(J.T @ J) * max(1.0, np.mean(r ** 2))
-        out["beta_sigma"] = beta * np.sqrt(cov[0, 0])   # d(beta) = beta * d(log beta)
+        active = np.linalg.norm(J, axis=0) > 0          # drop fixed params (e.g. wind given as a profile)
+        Ja = J[:, active]
+        cov = np.linalg.inv(Ja.T @ Ja) * max(1.0, np.mean(r ** 2))
+        out["beta_sigma"] = beta * np.sqrt(cov[0, 0])   # d(beta) = beta * d(log beta); beta is column 0
     except np.linalg.LinAlgError:
         out["beta_sigma"] = np.nan
     return out

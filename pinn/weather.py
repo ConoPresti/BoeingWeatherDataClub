@@ -1,23 +1,41 @@
-"""Launch-time surface weather from KSBN (South Bend ASOS) via the Iowa Environmental
-Mesonet (IEM), converted to the PINN's PadWeather inputs, plus a simple go/no-go check.
+"""Launch-time weather for the PINN.
 
-KSBN is ~23 km from the Three Oaks, MI pad and has 1-minute ASOS data. The pad's own
-pre-launch altimeter pressure is used as the pressure reference (goal 3: pad
-measurements as the reference); KSBN supplies temperature, humidity and surface wind.
+Sources, kept deliberately few (add more only when these disagree):
+  * KSBN South Bend ASOS (23 km ESE, 1-minute data): primary surface station. Supplies the
+    pad air temperature and humidity that set the density.
+  * KMGC Michigan City AWOS (22 km WSW, ~20-minute reports, whole degrees): cross-check on
+    KSBN and the second wind reading for go/no-go. Not blended into density: it sits on the
+    Lake Michigan shore, and on 2026-03-01 its humidity and wind differed sharply from the
+    inland pad.
+  * HRRR via Open-Meteo: one profile source for winds (and temperature) aloft. The same API
+    serves archived runs (training) and forecasts (launch day), so inputs stay consistent.
+  * The pad altimeter's pre-launch pressure is the pressure reference.
+
+Station data comes from the Iowa Environmental Mesonet (IEM). IEM rate-limits rapid
+requests, so calls are spaced out and retried.
 """
 from __future__ import annotations
 
 import io
+import time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 import requests
 
-KSBN_ELEV_M = 237.0
 IEM = "https://mesonet.agron.iastate.edu/cgi-bin/request"
+OPEN_METEO_ARCHIVE = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
 MS_PER_KT = 0.514444
 MPH_PER_MS = 2.23694
+
+PAD = dict(lat=41.7775, lon=-86.5768, elev_m=199.0)       # Three Oaks, MI (GPS tracker on the pad)
+STATIONS = {
+    "KSBN": dict(iem="SBN", lat=41.7072, lon=-86.3164, elev_m=237.0, kind="ASOS"),
+    "KMGC": dict(iem="MGC", lat=41.7033, lon=-86.8212, elev_m=197.1, kind="AWOS"),
+}
+T_AGREE_C = 2.0          # KSBN vs KMGC temperature difference that triggers a QC flag
 
 
 def _rh_from_dewpoint(T_c, Td_c):
@@ -25,61 +43,181 @@ def _rh_from_dewpoint(T_c, Td_c):
     return np.exp(a * Td_c / (b + Td_c) - a * T_c / (b + T_c))
 
 
-def ksbn_1min(launch_utc: datetime, window_min: int = 15) -> pd.DataFrame:
-    """1-minute ASOS obs within +/- window_min of launch. Columns in SI units."""
-    s = (launch_utc - timedelta(minutes=window_min)).strftime("%Y-%m-%dT%H:%MZ")
-    e = (launch_utc + timedelta(minutes=window_min)).strftime("%Y-%m-%dT%H:%MZ")
-    r = requests.get(f"{IEM}/asos1min.py", timeout=60, params=dict(
-        station="SBN", sts=s, ets=e, vars=["tmpf", "dwpf", "sknt", "drct", "gust_sknt", "pres1"],
-        tz="UTC", what="download", delim="comma"))
+def _get(url, params, tries=4, pause=6.0):
+    """GET with retry; IEM answers 'Too many requests' when called back to back."""
+    for k in range(tries):
+        r = requests.get(url, params=params, timeout=60)
+        if r.ok and "Too many requests" not in r.text:
+            return r
+        time.sleep(pause * (k + 1))
     r.raise_for_status()
+    raise RuntimeError(f"rate-limited by {url}")
+
+
+def _utc(t: datetime) -> pd.Timestamp:
+    t = pd.Timestamp(t)
+    return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+
+
+# --------------------------------------------------------------------------
+# Surface stations
+# --------------------------------------------------------------------------
+def ksbn_1min(launch_utc: datetime, window_min: int = 15) -> pd.DataFrame:
+    """KSBN 1-minute ASOS obs within +/- window_min of launch. Columns in SI units."""
+    t = _utc(launch_utc)
+    r = _get(f"{IEM}/asos1min.py", dict(
+        station="SBN", sts=(t - pd.Timedelta(minutes=window_min)).strftime("%Y-%m-%dT%H:%MZ"),
+        ets=(t + pd.Timedelta(minutes=window_min)).strftime("%Y-%m-%dT%H:%MZ"),
+        vars=["tmpf", "dwpf", "sknt", "drct", "gust_sknt", "pres1"],
+        tz="UTC", what="download", delim="comma"))
     d = pd.read_csv(io.StringIO(r.text), na_values=["M"])
-    d["valid"] = pd.to_datetime(d["valid(UTC)"], utc=True)
     out = pd.DataFrame({
-        "valid": d["valid"],
+        "valid": pd.to_datetime(d["valid(UTC)"], utc=True),
         "T_c": (d["tmpf"] - 32) * 5 / 9,
         "Td_c": (d["dwpf"] - 32) * 5 / 9,
         "wind_ms": d["sknt"] * MS_PER_KT,
         "wind_dir_deg": d["drct"],
-        "gust_ms": d.get("gust_sknt", np.nan) * MS_PER_KT,
+        "gust_ms": d["gust_sknt"] * MS_PER_KT if "gust_sknt" in d else np.nan,
         "P_station_hpa": d["pres1"] * 33.8639,
     })
     out["RH"] = _rh_from_dewpoint(out["T_c"], out["Td_c"])
     return out
 
 
-def ksbn_metar(launch_utc: datetime, hours: int = 2) -> pd.DataFrame:
-    """Routine/special METARs around launch (for present-weather / precip codes)."""
-    s, e = launch_utc - timedelta(hours=hours), launch_utc + timedelta(hours=hours)
-    r = requests.get(f"{IEM}/asos.py", timeout=60, params=dict(
-        station="SBN", data=["tmpc", "dwpc", "relh", "alti", "sknt", "drct", "gust", "wxcodes", "p01i"],
-        year1=s.year, month1=s.month, day1=s.day, hour1=s.hour, minute1=s.minute,
-        year2=e.year, month2=e.month, day2=e.day, hour2=e.hour, minute2=e.minute,
-        tz="Etc/UTC", format="onlycomma", latlon="no", missing="M", trace="T",
-        report_type=[3, 4]))
-    r.raise_for_status()
+def metar(station: str, launch_utc: datetime, before_min: int = 90, after_min: int = 60) -> pd.DataFrame:
+    """Routine, special and (KSBN) 5-minute reports around launch, in SI units.
+    Works for ASOS and AWOS sites. `station` is 'KSBN' or 'KMGC' (or any IEM id)."""
+    sid = STATIONS.get(station, {}).get("iem", station.lstrip("K"))
+    t = _utc(launch_utc)
+    a, b = t - pd.Timedelta(minutes=before_min), t + pd.Timedelta(minutes=after_min)
+    r = _get(f"{IEM}/asos.py", dict(
+        station=sid, data=["tmpc", "dwpc", "relh", "alti", "sknt", "drct", "gust", "wxcodes", "p01i"],
+        year1=a.year, month1=a.month, day1=a.day, hour1=a.hour, minute1=a.minute,
+        year2=b.year, month2=b.month, day2=b.day, hour2=b.hour, minute2=b.minute,
+        tz="Etc/UTC", format="onlycomma", latlon="no", missing="M", trace="T"))
     d = pd.read_csv(io.StringIO(r.text), na_values=["M"])
     d["valid"] = pd.to_datetime(d["valid"], utc=True)
-    return d
+    return pd.DataFrame({
+        "station": station, "valid": d["valid"], "T_c": d["tmpc"], "RH": d["relh"] / 100,
+        "alti_inhg": d["alti"], "wind_ms": d["sknt"] * MS_PER_KT, "wind_dir_deg": d["drct"],
+        "gust_ms": d["gust"] * MS_PER_KT, "wxcodes": d["wxcodes"], "precip_in": d["p01i"],
+    })
 
 
-def pad_weather_from_ksbn(launch_utc: datetime, pad_elev_m: float, pad_P0_pa: float | None = None,
-                          window_min: int = 5):
-    """Mean KSBN conditions within +/- window_min of launch, corrected to pad elevation.
-    Returns dict(T0 [K], RH [0-1], P0 [Pa], wind_ms, wind_dir_deg, n_obs)."""
-    d = ksbn_1min(launch_utc, window_min)
-    dz = pad_elev_m - KSBN_ELEV_M
-    T_c = d["T_c"].mean() - 0.0065 * dz                  # standard-lapse elevation correction
-    P_ksbn = d["P_station_hpa"].mean() * 100 * np.exp(-9.80665 * dz / (287.05 * (T_c + 273.15)))
-    # vector-mean wind direction
-    u = -(d["wind_ms"] * np.sin(np.radians(d["wind_dir_deg"]))).mean()
-    v = -(d["wind_ms"] * np.cos(np.radians(d["wind_dir_deg"]))).mean()
-    return dict(T0=T_c + 273.15, RH=float(d["RH"].mean()),
-                P0=pad_P0_pa if pad_P0_pa is not None else P_ksbn, P0_ksbn_at_pad=P_ksbn,
-                wind_ms=float(d["wind_ms"].mean()), gust_ms=float(np.nanmax(d["gust_ms"])) if d["gust_ms"].notna().any() else np.nan,
-                wind_dir_deg=float(np.degrees(np.arctan2(-u, -v)) % 360), n_obs=len(d))
+def _vector_mean_dir(speed, direction):
+    u = -(speed * np.sin(np.radians(direction))).mean()
+    v = -(speed * np.cos(np.radians(direction))).mean()
+    return float(np.degrees(np.arctan2(-u, -v)) % 360)
 
 
+def surface_obs(launch_utc: datetime, window_min: int = 30) -> pd.DataFrame:
+    """One summary row per station (KSBN, KMGC) for the window around launch."""
+    t = _utc(launch_utc)
+    rows = []
+    for st in STATIONS:
+        d = metar(st, t, before_min=window_min, after_min=window_min)
+        if st == "KSBN":
+            # temperature/humidity come hourly in METARs; the 1-minute feed has them every minute
+            one = ksbn_1min(t, window_min=min(window_min, 15))
+            T, RH = one["T_c"].mean(), one["RH"].mean()
+            wind, wdir = one["wind_ms"].mean(), _vector_mean_dir(one["wind_ms"], one["wind_dir_deg"])
+            gust = np.nanmax([d["gust_ms"].max(), one["gust_ms"].max()])
+        else:
+            T, RH = d["T_c"].mean(), d["RH"].mean()
+            wind, wdir = d["wind_ms"].mean(), _vector_mean_dir(d["wind_ms"].fillna(0), d["wind_dir_deg"].fillna(0))
+            gust = d["gust_ms"].max()
+        codes = " ".join(d["wxcodes"].dropna().astype(str))
+        rows.append(dict(station=st, kind=STATIONS[st]["kind"], n_reports=len(d), T_c=T, RH=RH,
+                         wind_ms=wind, wind_dir_deg=wdir, gust_ms=gust, wx=codes,
+                         max_wind_ms=np.nanmax([d["wind_ms"].max(), wind])))
+        time.sleep(2)
+    return pd.DataFrame(rows).set_index("station")
+
+
+def pad_surface(launch_utc: datetime, pad_P0_pa: float | None = None, obs: pd.DataFrame | None = None,
+                pad_elev_m: float = PAD["elev_m"]) -> dict:
+    """Pad T0/RH/P0 for the density model.
+    T0 and RH: KSBN, elevation-corrected with the standard lapse rate. If KSBN is missing,
+    fall back to KMGC. If the two stations differ by more than T_AGREE_C, keep KSBN and flag it.
+    P0: the pad altimeter's pre-launch pressure when given (the reference)."""
+    obs = surface_obs(launch_utc) if obs is None else obs
+    src = "KSBN" if np.isfinite(obs.loc["KSBN", "T_c"]) else "KMGC"
+    dz = pad_elev_m - STATIONS[src]["elev_m"]
+    T_c = obs.loc[src, "T_c"] - 0.0065 * dz
+    dT = abs(obs.loc["KSBN", "T_c"] - obs.loc["KMGC", "T_c"])
+    flags = []
+    if np.isfinite(dT) and dT > T_AGREE_C:
+        flags.append(f"KSBN and KMGC differ by {dT:.1f} C; using {src}")
+    if src != "KSBN":
+        flags.append("KSBN missing; using KMGC")
+    if pad_P0_pa is None:
+        flags.append("no pad pressure; P0 is a standard-atmosphere guess")
+    return dict(T0=T_c + 273.15, RH=float(obs.loc[src, "RH"]), source=src, dT_stations=dT,
+                P0=pad_P0_pa if pad_P0_pa is not None else 101325.0 * (1 - 2.25577e-5 * pad_elev_m) ** 5.25588,
+                flags=flags)
+
+
+# --------------------------------------------------------------------------
+# HRRR profile via Open-Meteo
+# --------------------------------------------------------------------------
+LEVELS_HPA = (1000, 975, 950, 925, 900, 875, 850, 800, 750, 700)
+
+
+def hrrr_profile(launch_utc: datetime, lat: float = PAD["lat"], lon: float = PAD["lon"],
+                 pad_elev_m: float = PAD["elev_m"], model: str = "ncep_hrrr_conus") -> pd.DataFrame:
+    """HRRR wind and temperature profile at the pad, linearly interpolated in time to launch.
+    Uses the archive endpoint for past launches and the forecast endpoint for recent/future ones.
+    Returns rows ordered by height: z_agl [m], T_c, wind_ms, wind_dir_deg (meteorological, FROM),
+    u_east, v_north [m/s] (direction the air moves TOWARD). Levels below ground are dropped;
+    a 10 m surface row is added."""
+    t = _utc(launch_utc)
+    now = pd.Timestamp.now(tz="UTC")
+    url = OPEN_METEO_ARCHIVE if t < now - pd.Timedelta(days=3) else OPEN_METEO_FORECAST
+    hourly = ["temperature_2m", "wind_speed_10m", "wind_direction_10m"]
+    for p in LEVELS_HPA:
+        hourly += [f"{v}_{p}hPa" for v in ("geopotential_height", "temperature", "wind_speed", "wind_direction")]
+    day = t.strftime("%Y-%m-%d")
+    r = requests.get(url, timeout=60, params=dict(
+        latitude=lat, longitude=lon, start_date=day,
+        end_date=(t + pd.Timedelta(hours=1)).strftime("%Y-%m-%d"),
+        hourly=",".join(hourly), models=model, wind_speed_unit="ms", timezone="UTC"))
+    r.raise_for_status()
+    h = pd.DataFrame(r.json()["hourly"])
+    h["time"] = pd.to_datetime(h["time"], utc=True)
+    h = h.set_index("time").astype(float)
+    # time interpolation on u/v (not on direction)
+    t0 = t.floor("h")
+    t1 = t0 + pd.Timedelta(hours=1)
+    f = (t - t0) / pd.Timedelta(hours=1)
+    rows = []
+
+    def uv(spd, d):
+        return -spd * np.sin(np.radians(d)), -spd * np.cos(np.radians(d))
+
+    def at(col_spd, col_dir, col_T, col_z):
+        a, b = h.loc[t0], h.loc[t1]
+        ua, va = uv(a[col_spd], a[col_dir])
+        ub, vb = uv(b[col_spd], b[col_dir])
+        z = (1 - f) * a[col_z] + f * b[col_z] if isinstance(col_z, str) else col_z
+        return z, (1 - f) * a[col_T] + f * b[col_T], (1 - f) * ua + f * ub, (1 - f) * va + f * vb
+
+    z, T, u, v = at("wind_speed_10m", "wind_direction_10m", "temperature_2m", 10.0)
+    rows.append(dict(level="10m", z_agl=10.0, T_c=T, u_east=u, v_north=v))
+    for p in LEVELS_HPA:
+        z, T, u, v = at(f"wind_speed_{p}hPa", f"wind_direction_{p}hPa", f"temperature_{p}hPa",
+                        f"geopotential_height_{p}hPa")
+        if z - pad_elev_m > 15:
+            rows.append(dict(level=f"{p}hPa", z_agl=z - pad_elev_m, T_c=T, u_east=u, v_north=v))
+    prof = pd.DataFrame(rows).sort_values("z_agl").reset_index(drop=True)
+    prof["wind_ms"] = np.hypot(prof.u_east, prof.v_north)
+    prof["wind_dir_deg"] = np.degrees(np.arctan2(-prof.u_east, -prof.v_north)) % 360
+    prof.attrs.update(model=model, endpoint=url, valid=str(t))
+    return prof
+
+
+# --------------------------------------------------------------------------
+# Go / no-go
+# --------------------------------------------------------------------------
 PRECIP_CODES = ("RA", "DZ", "SN", "SG", "PL", "GR", "GS", "UP", "TS", "SH", "FZ")
 
 
@@ -87,7 +225,7 @@ def go_no_go(wind_ms: float, gust_ms: float | None = None, wxcodes: str | None =
              max_wind_mph: float = 15.0) -> dict:
     """Team launch limits: surface wind < 15 mph (gusts included) and no precipitation."""
     w_mph = max(wind_ms, gust_ms if gust_ms is not None and np.isfinite(gust_ms) else 0.0) * MPH_PER_MS
-    wx = (wxcodes or "") if isinstance(wxcodes, str) else ""
+    wx = wxcodes if isinstance(wxcodes, str) else ""
     precip = any(c in wx for c in PRECIP_CODES)
     reasons = []
     if w_mph >= max_wind_mph:
@@ -95,3 +233,13 @@ def go_no_go(wind_ms: float, gust_ms: float | None = None, wxcodes: str | None =
     if precip:
         reasons.append(f"precipitation reported ({wx})")
     return dict(go=not reasons, wind_mph=round(w_mph, 1), precip=precip, reasons=reasons)
+
+
+def go_no_go_stations(obs: pd.DataFrame, max_wind_mph: float = 15.0) -> dict:
+    """Go/no-go on the worst case of both stations: highest sustained wind or gust, and any
+    precipitation code at either one."""
+    worst = np.nanmax(obs[["max_wind_ms", "gust_ms"]].to_numpy(dtype=float))
+    codes = " ".join(obs["wx"].astype(str))
+    res = go_no_go(worst, None, codes, max_wind_mph)
+    res["worst_station"] = obs[["max_wind_ms", "gust_ms"]].max(axis=1).idxmax()
+    return res

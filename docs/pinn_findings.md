@@ -1,10 +1,11 @@
-# Coast PINN: findings from the 2026-03-01 flight (2026-11-15)
+# Coast PINN: findings from the 2026-03-01 flight (updated 2026-11-15)
 
 ## Summary
-- The PINN now recovers the same drag parameter as the classical shooting fit: $\beta = 3.33\times10^{-4}$ m$^2$/kg with KSBN weather. Three seeds land within 0.1% of the baseline, and the wind, barometer-bias coefficient and residuals also match.
+- The PINN recovers the same drag parameter as the classical shooting fit: $\beta = 3.51\times10^{-4}$ m$^2$/kg ($C_d \approx 0.63$), within 0.05%, with KSBN temperature and humidity and an HRRR wind profile.
 - The earlier mismatch (PINN $3.9\times10^{-4}$ vs baseline $1.0\times10^{-4}$) and the impossible 75 m/s wind were both caused by the **barometer, not the inertial data**. The GPS tracker settles this.
 - The deceleration-check failure on 3-1 is explained by the same barometer errors.
-- With burnout mass 16.87 kg and diameter 6.112 in (2026 CDR flysheet), $C_d \approx 0.59$. The CDR predicts 0.40–0.45 at zero angle of attack.
+- The CDR predicts $C_d$ 0.40–0.45 at zero angle of attack (burnout mass 16.87 kg, diameter 6.112 in).
+- Re-predicted 3-1 apogee: 1287 m, against 1293 m (corrected baro), 1294 m (inertial) and 1256 m (GPS).
 
 ## What was wrong with the data
 1. **The barometer reads high at speed (static-port error).** At burnout the baro altitude is about 525 m, while GPS and the Blue Raven inertial solution both give about 290 m. GPS vertical speed (172 m/s at burnout) and horizontal speed (31 m/s at apogee) match the inertial velocities. The error grows with airspeed squared, so both fits now model the barometer as
@@ -14,16 +15,33 @@ $$z_{baro} = z + c_{port}\,\frac{|\mathbf V_{air}|^2}{2g},\qquad c_{port}\approx
 4. **The pad temperature was wrong.** The avionics-bay thermometer read 16.7 C against KSBN's 1.3 C. Density is 5.5% higher with KSBN, and $\beta$ is 5% lower.
 
 ## Fit results (2026-03-01, KSBN T0 = 1.3 C, RH 31%)
-| Quantity | Shooting baseline | PINN (3 seeds) |
-|---|---|---|
-| $\beta$ [m$^2$/kg] | $3.32\times10^{-4}$ | $3.33\times10^{-4}$ (spread < 0.2%) |
-| Wind (DR, CR) [m/s] | (6.9, 10.6) | (6.8–7.0, 10.2–10.4) |
-| $c_{port}$ | 0.11 | 0.11 |
-| RMSE baro / $v_z$ / $v_h$ | about 5 m / 3.1 m/s / 1.1 m/s | same |
+| Fit | $\beta$ [m$^2$/kg] | $C_d$ | RMSE baro / $v_z$ / $v_h$ |
+|---|---|---|---|
+| Shooting, wind learned as a constant (12.6 m/s) | $3.32\times10^{-4}$ | 0.59 | 5.1 m / 3.2 / 1.1 m/s |
+| **Shooting, HRRR wind profile** | $3.51\times10^{-4} \pm 0.02\times10^{-4}$ | **0.63** | 5.0 m / 3.3 / 1.2 m/s |
+| **PINN, HRRR wind profile (3 seeds)** | $3.51\times10^{-4}$ (spread < 0.01%) | 0.62 | same |
+
+$c_{port} = 0.11$ in every fit. The ± is the statistical error from the fit only; systematics (temperature source, model form) are larger.
+
+## Weather sources (minimal set; add only when these disagree)
+| Source | Role |
+|---|---|
+| KSBN South Bend ASOS, 1-minute, 23 km ESE | Pad temperature and humidity for density (elevation-corrected) |
+| KMGC Michigan City AWOS, 20-minute, 22 km WSW | Cross-check on KSBN (flags a difference > 2 C); second wind for go/no-go |
+| HRRR via Open-Meteo | Wind profile $\mathbf W(z)$ over the flight; the same API serves archive and forecast |
+| Pad altimeter, pre-launch | Pressure reference |
+
+KMGC is not blended into density. It sits on the lakeshore: on 3-1 it read 45% RH and 10-12 kt from the north, against KSBN's 31% and 5-6 kt from the east. Temperatures agreed to about 1 C. Go/no-go uses the worst wind of the two, so 3-1 comes out no-go on KMGC's 15 kt gusts.
+
+## Wind: why it is an input, not a fitted parameter
+- Learned as a free constant, the wind comes out at 12.6 m/s from 49 deg.
+- HRRR, GFS and ECMWF all give about 4 m/s from about 50 deg over the coast altitudes.
+- The direction matches, as does the parachute drift (toward about 245 deg); the speed is three times too high. The free wind is absorbing something the model leaves out, most likely lift while the rocket was tilted.
+- Feeding in the HRRR profile gives $\beta = 3.51\times10^{-4}$ m$^2$/kg ($C_d \approx 0.63$). The PINN matches the shooting fit to within 0.05%.
+- The altimeter's DR axis points about 286 deg (CR about 196 deg), found by matching the inertial displacement to the GPS track.
 
 ## Open issues
 - **$C_d$ 0.59 vs 0.40–0.45.** The fitted $C_d$ absorbs angle-of-attack drag from the large tilt. The burnout mass also needs confirming with the rocket team.
-- **Wind** is a single layer average over 500–1350 m AGL in the altimeter's DR/CR frame. Check it against HRRR or sounding winds aloft (KSBN surface wind was 2–3 m/s).
 - **2026-02-14** is a barometer-only EasyMini log whose burnout flag is at about 1 s (the motor burns 2.2 s). Without independent velocity, the barometer bias, $\beta$ and wind cannot be separated, so it is excluded from training.
 - **The ensemble range** is optimizer spread only. A real uncertainty band needs leave-one-flight-out validation on the 2024-25 full-scale flights (Fullscale_2_23_2025 plus the two 4/12/25 flights).
 - **Project scope:** Boeing's deliverable is the landing zone. Next stages are the wind profile $w(z)$ (goal 2), the GPS tracker as a 10 Hz loss term (goal 1), and the descent/drift model.

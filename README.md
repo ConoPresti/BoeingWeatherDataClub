@@ -23,7 +23,7 @@ On Windows, use `.venv\Scripts\pip install -r requirements.txt`.
 |---|---|
 | `WeatherDataSources.ipynb` | Weather source pulls (AWC, IEM ASOS, Open-Meteo, RTMA-RU, HRRR, NEXRAD VWP, Wyoming soundings) |
 | `pinn/coast_pinn.py` | Coast-phase PINN (burnout to apogee) and the classical shooting-fit baseline |
-| `pinn/weather.py` | KSBN launch-time weather via the Iowa Environmental Mesonet, plus the go/no-go check |
+| `pinn/weather.py` | Launch-time weather: KSBN and KMGC surface observations (Iowa Environmental Mesonet), HRRR wind profile (Open-Meteo), go/no-go |
 | `pinn/check_flights.py` | Data sanity checks and baseline fits; `--train` also trains the PINN |
 | `notebooks/PINN_Coast_Apogee.ipynb` | End-to-end run: data check, beta fit, `predict_apogee()`, scenario CSV |
 | `data/flights/` | Altimeter and GPS exports for the 2026 flights |

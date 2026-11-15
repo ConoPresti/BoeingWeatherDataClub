@@ -2,6 +2,8 @@
 baseline fit of the drag parameter beta. Run from the repo root:
     python pinn/check_flights.py            # sanity checks + baseline fits
     python pinn/check_flights.py --train    # also train the PINN on 2026-03-01
+Offline quick check: it uses the bay thermometer and a learned constant wind. The notebook is the
+full version, with KSBN/KMGC surface weather and the HRRR wind profile.
 """
 import sys
 from pathlib import Path
