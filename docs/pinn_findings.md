@@ -29,5 +29,6 @@ $$z_{baro} = z + c_{port}\,\frac{|\mathbf V_{air}|^2}{2g},\qquad c_{port}\approx
 - **Project scope:** Boeing's deliverable is the landing zone. Next stages are the wind profile $w(z)$ (goal 2), the GPS tracker as a 10 Hz loss term (goal 1), and the descent/drift model.
 
 ## How to run
-- Colab: open `notebooks/PINN_Coast_Apogee.ipynb` on branch `pinn-coast-v1` and run all cells (about 2 min on CPU).
-- Local: `python pinn/check_flights.py --train`
+Run it in VS Code or PyCharm with the repo's `.venv` as the interpreter. The README covers the one-time setup.
+- Notebook: open `notebooks/PINN_Coast_Apogee.ipynb` on branch `pinn-coast-v1` and Run All (about 2 min on CPU).
+- Script: `.venv/bin/python pinn/check_flights.py --train`, or the IDE's Run button on that file.
