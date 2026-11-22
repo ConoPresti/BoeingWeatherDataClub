@@ -116,19 +116,25 @@ def surface_obs(launch_utc: datetime, window_min: int = 30) -> pd.DataFrame:
     rows = []
     for st in STATIONS:
         d = metar(st, t, before_min=window_min, after_min=window_min)
-        if st == "KSBN":
+        # station pressure from the altimeter setting (METAR), used when no 1-minute pressure exists
+        elev = STATIONS.get(st, {}).get("elev_m", 0.0)
+        P_st = (d["alti_inhg"] * 33.8639 * ((288.0 - 0.0065 * elev) / 288.0) ** 5.2561).mean()
+        one = ksbn_1min(t, window_min=min(window_min, 15)) if st == "KSBN" else pd.DataFrame()
+        if len(one) and np.isfinite(one["T_c"]).any():
             # temperature/humidity come hourly in METARs; the 1-minute feed has them every minute
-            one = ksbn_1min(t, window_min=min(window_min, 15))
             T, RH = one["T_c"].mean(), one["RH"].mean()
             wind, wdir = one["wind_ms"].mean(), _vector_mean_dir(one["wind_ms"], one["wind_dir_deg"])
             gust = np.nanmax([d["gust_ms"].max(), one["gust_ms"].max()])
+            if np.isfinite(one["P_station_hpa"]).any():
+                P_st = one["P_station_hpa"].mean()
         else:
+            # AWOS, or KSBN when the 1-minute feed has not caught up yet (it lags for live use)
             T, RH = d["T_c"].mean(), d["RH"].mean()
             wind, wdir = d["wind_ms"].mean(), _vector_mean_dir(d["wind_ms"].fillna(0), d["wind_dir_deg"].fillna(0))
             gust = d["gust_ms"].max()
         codes = " ".join(d["wxcodes"].dropna().astype(str))
         rows.append(dict(station=st, kind=STATIONS[st]["kind"], n_reports=len(d), T_c=T, RH=RH,
-                         wind_ms=wind, wind_dir_deg=wdir, gust_ms=gust, wx=codes,
+                         P_station_hpa=P_st, wind_ms=wind, wind_dir_deg=wdir, gust_ms=gust, wx=codes,
                          max_wind_ms=np.nanmax([d["wind_ms"].max(), wind])))
         time.sleep(2)
     return pd.DataFrame(rows).set_index("station")
@@ -239,7 +245,106 @@ def go_no_go_stations(obs: pd.DataFrame, max_wind_mph: float = 15.0) -> dict:
     """Go/no-go on the worst case of both stations: highest sustained wind or gust, and any
     precipitation code at either one."""
     worst = np.nanmax(obs[["max_wind_ms", "gust_ms"]].to_numpy(dtype=float))
-    codes = " ".join(obs["wx"].astype(str))
+    codes = " ".join(obs["wx"].fillna("").astype(str))
     res = go_no_go(worst, None, codes, max_wind_mph)
     res["worst_station"] = obs[["max_wind_ms", "gust_ms"]].max(axis=1).idxmax()
     return res
+
+
+# --------------------------------------------------------------------------
+# Notebook helpers: weather for every launch, cached, as one clean row each
+# --------------------------------------------------------------------------
+# Wind direction everywhere is meteorological: the direction the wind blows FROM.
+# A rocket under a parachute drifts TOWARD wind_dir + 180.
+
+def air_density(P_hpa, T_c, RH):
+    """Moist-air density [kg/m^3] from pressure [hPa], temperature [C] and RH (0-1).
+    Humid air is slightly LESS dense than dry air at the same P and T."""
+    e_s = 6.1094 * np.exp(17.625 * T_c / (T_c + 243.04))           # hPa
+    e = RH * e_s
+    Tv = (T_c + 273.15) / (1.0 - (e / P_hpa) * (1.0 - 0.622))
+    return (P_hpa * 100.0) / (287.05 * Tv)
+
+
+def pressure_at_pad(P_station_hpa, T_c, station_elev_m, pad_elev_m=PAD["elev_m"]):
+    """Move a station pressure to the pad's elevation (hypsometric equation)."""
+    return P_station_hpa * np.exp(9.80665 * (station_elev_m - pad_elev_m) / (287.05 * (T_c + 273.15)))
+
+
+def wind_at(prof: pd.DataFrame, z_m: float):
+    """Wind speed [m/s] and direction [deg FROM] at height z_m above the pad, from a profile."""
+    u = np.interp(z_m, prof["z_agl"], prof["u_east"])
+    v = np.interp(z_m, prof["z_agl"], prof["v_north"])
+    return float(np.hypot(u, v)), float(np.degrees(np.arctan2(-u, -v)) % 360)
+
+
+def layer_mean_wind(prof: pd.DataFrame, z_top_m: float):
+    """Average wind (vector mean) from the ground up to z_top_m: the wind a falling rocket feels."""
+    z = np.linspace(10.0, z_top_m, 200)
+    u = np.interp(z, prof["z_agl"], prof["u_east"]).mean()
+    v = np.interp(z, prof["z_agl"], prof["v_north"]).mean()
+    return float(np.hypot(u, v)), float(np.degrees(np.arctan2(-u, -v)) % 360)
+
+
+def get_launch_weather(flight_id: str, launch_utc, cache_dir="data/weather", refresh=False):
+    """Surface summary (KSBN + KMGC) and HRRR wind profile for one launch.
+    The first call downloads and saves two CSVs; later calls read them back (no internet needed)."""
+    from pathlib import Path
+    cache = Path(cache_dir)
+    f_obs, f_prof = cache / f"{flight_id}_surface.csv", cache / f"{flight_id}_profile.csv"
+    if f_obs.exists() and f_prof.exists() and not refresh:
+        return pd.read_csv(f_obs, index_col="station"), pd.read_csv(f_prof)
+    t = _utc(launch_utc)
+    obs = surface_obs(t)
+    time.sleep(2)
+    prof = hrrr_profile(t)
+    cache.mkdir(parents=True, exist_ok=True)
+    obs.to_csv(f_obs)
+    prof.to_csv(f_prof, index=False)
+    return obs, prof
+
+
+def live_weather(launch_utc=None):
+    """Launch-day pull: current surface obs and the HRRR forecast profile for launch_utc (default: now)."""
+    t = pd.Timestamp.now(tz="UTC") if launch_utc is None else _utc(launch_utc)
+    obs = surface_obs(t, window_min=30)
+    time.sleep(2)
+    return obs, hrrr_profile(t)
+
+
+PROFILE_HEIGHTS_M = (300, 600, 900, 1200)
+
+
+def clean_inputs(obs: pd.DataFrame, prof: pd.DataFrame, top_m: float | None = None,
+                 pad_elev_m: float = PAD["elev_m"]) -> dict:
+    """One row of clean, model-ready weather. Units are in the column names.
+    temp/RH/pressure come from KSBN (KMGC if KSBN is missing), moved to the pad's elevation.
+    top_m: top of the layer for the mean wind (use the apogee; default 1000 m)."""
+    src = "KSBN" if np.isfinite(obs.loc["KSBN", "T_c"]) else "KMGC"
+    elev = STATIONS[src]["elev_m"]
+    T = obs.loc[src, "T_c"] - 0.0065 * (pad_elev_m - elev)
+    RH = float(obs.loc[src, "RH"])
+    P_st = obs.loc[src, "P_station_hpa"] if "P_station_hpa" in obs else np.nan
+    if np.isfinite(P_st):
+        P, P_src = pressure_at_pad(P_st, obs.loc[src, "T_c"], elev, pad_elev_m), src
+    else:   # older cached files have no pressure: fall back to the standard atmosphere at the pad
+        P, P_src = 1013.25 * (1 - 2.25577e-5 * pad_elev_m) ** 5.25588, "standard atmosphere"
+    gust = np.nanmax(obs["gust_ms"].to_numpy(dtype=float)) if obs["gust_ms"].notna().any() else np.nan
+    row = dict(
+        weather_source=src, pressure_source=P_src,
+        temp_c=round(T, 2), rh_pct=round(100 * RH, 1), pressure_hpa=round(P, 1),
+        density_kgm3=round(air_density(P, T, RH), 4),
+        wind_sfc_ms=round(obs.loc["KSBN", "wind_ms"], 2),
+        wind_sfc_dir_deg=round(obs.loc["KSBN", "wind_dir_deg"], 0),
+        gust_ms=round(gust, 2),
+        kmgc_wind_ms=round(obs.loc["KMGC", "wind_ms"], 2),
+        ksbn_kmgc_temp_diff_c=round(abs(obs.loc["KSBN", "T_c"] - obs.loc["KMGC", "T_c"]), 1),
+    )
+    for z in PROFILE_HEIGHTS_M:
+        s, d = wind_at(prof, z)
+        row[f"wind_{z}m_ms"], row[f"wind_{z}m_dir_deg"] = round(s, 2), round(d, 0)
+    top = 1000.0 if top_m is None or not np.isfinite(top_m) else float(top_m)
+    s, d = layer_mean_wind(prof, top)
+    row.update(wind_mean_ms=round(s, 2), wind_mean_dir_deg=round(d, 0), wind_mean_top_m=round(top, 0),
+               wx_codes=" ".join(obs["wx"].fillna("").astype(str)).strip())
+    return row
