@@ -315,7 +315,7 @@ def live_weather(launch_utc=None):
 PROFILE_HEIGHTS_M = (300, 600, 900, 1200)
 
 
-def clean_inputs(obs: pd.DataFrame, prof: pd.DataFrame, top_m: float | None = None,
+def weather_inputs(obs: pd.DataFrame, prof: pd.DataFrame, top_m: float | None = None,
                  pad_elev_m: float = PAD["elev_m"]) -> dict:
     """One row of clean, model-ready weather. Units are in the column names.
     temp/RH/pressure come from KSBN (KMGC if KSBN is missing), moved to the pad's elevation.
@@ -348,3 +348,83 @@ def clean_inputs(obs: pd.DataFrame, prof: pd.DataFrame, top_m: float | None = No
     row.update(wind_mean_ms=round(s, 2), wind_mean_dir_deg=round(d, 0), wind_mean_top_m=round(top, 0),
                wx_codes=" ".join(obs["wx"].fillna("").astype(str)).strip())
     return row
+
+
+# --------------------------------------------------------------------------
+# Environment Team public functions (one per deliverable)
+# --------------------------------------------------------------------------
+def load_launches(path="data/launches.csv") -> pd.DataFrame:
+    """Every past launch with a GPS log (built by pinn/build_launches.py)."""
+    return pd.read_csv(path, parse_dates=["launch_utc"])
+
+
+def past_launch_weather(launches: pd.DataFrame, cache_dir="data/weather", refresh=False) -> dict:
+    """1. Weather for every past launch: {flight_id: (surface obs, HRRR profile)}.
+    Downloads once, then reads back from cache_dir. Launches that fail are listed, not fatal."""
+    out, failed = {}, []
+    for _, f in launches.iterrows():
+        try:
+            out[f.flight_id] = get_launch_weather(f.flight_id, f.launch_utc, cache_dir, refresh)
+        except Exception as e:
+            failed.append(f"{f.flight_id}: {type(e).__name__}")
+    print(f"weather for {len(out)} of {len(launches)} launches" + (f"; failed: {failed}" if failed else ""))
+    return out
+
+
+def live_launch_weather(launch_time=None):
+    """2. Launch-day pull (default: now). Returns (surface obs, HRRR forecast profile), or (None, None)
+    with a message when there is no internet."""
+    try:
+        return live_weather(launch_time)
+    except Exception as e:
+        print(f"no live weather: {type(e).__name__}")
+        return None, None
+
+
+def build_weather_table(launches: pd.DataFrame, weather: dict, save_dir="results"):
+    """3. Clean inputs for every launch: one row each (weather_inputs joined to the launch table),
+    plus every profile height. Saves launch_weather.csv and launch_wind_profiles.csv."""
+    from pathlib import Path
+    rows, profs = [], []
+    for _, f in launches.iterrows():
+        if f.flight_id in weather:
+            obs, prof = weather[f.flight_id]
+            rows.append({"flight_id": f.flight_id, **weather_inputs(obs, prof, top_m=f.apogee_gps_m)})
+            profs.append(prof.assign(flight_id=f.flight_id))
+    table = launches.merge(pd.DataFrame(rows), on="flight_id")
+    profiles = pd.concat(profs, ignore_index=True) if profs else pd.DataFrame()
+    if save_dir:
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+        table.to_csv(Path(save_dir) / "launch_weather.csv", index=False)
+        profiles.to_csv(Path(save_dir) / "launch_wind_profiles.csv", index=False)
+    return table, profiles
+
+
+def launch_go_no_go(obs: pd.DataFrame, max_wind_mph: float = 15.0) -> dict:
+    """4. GO / NO-GO for one launch: worst wind or gust at either station under max_wind_mph,
+    and no precipitation code at either station."""
+    g = go_no_go_stations(obs, max_wind_mph)
+    return {"go": "GO" if g["go"] else "NO-GO", "worst_wind_mph": g["wind_mph"],
+            "worst_station": g["worst_station"], "reasons": "; ".join(g["reasons"])}
+
+
+def go_no_go_table(weather: dict) -> pd.DataFrame:
+    """4. GO / NO-GO for every launch in a weather dict."""
+    return pd.DataFrame([{"flight_id": k, **launch_go_no_go(obs)} for k, (obs, _) in weather.items()])
+
+
+def launch_day_report(launch_time=None, planned_apogee_m: float = 1300.0, save_dir="results"):
+    """Everything for launch day in one call: clean weather row, wind profile and GO / NO-GO.
+    Saves live_weather.csv. Returns None when there is no internet."""
+    from pathlib import Path
+    obs, prof = live_launch_weather(launch_time)
+    if obs is None:
+        return None
+    row = {"flight_id": "LIVE", **weather_inputs(obs, prof, top_m=planned_apogee_m)}
+    verdict = launch_go_no_go(obs)
+    if save_dir:
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([{**row, **verdict}]).to_csv(Path(save_dir) / "live_weather.csv", index=False)
+    print(f"LAUNCH DAY {prof.attrs.get('valid')}: {verdict['go']} "
+          f"(worst wind {verdict['worst_wind_mph']} mph at {verdict['worst_station']}) {verdict['reasons']}")
+    return {"inputs": row, "profile": prof, "go_no_go": verdict, "obs": obs}
