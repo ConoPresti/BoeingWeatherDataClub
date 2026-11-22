@@ -281,12 +281,45 @@ def get_launch_weather(flight_id: str, launch_utc, cache_dir="data/weather", ref
     return obs, prof
 
 
-def live_weather(launch_utc=None):
-    """Launch-day pull: current surface obs and the HRRR forecast profile for launch_utc (default: now)."""
+def device_location(timeout: float = 10.0) -> dict:
+    """Where this computer is, from its internet connection (ipinfo.io, no key needed).
+    Accuracy is about city level; on a phone hotspot it can be tens of km off, so the
+    notebook prints the place it found. Falls back to the club's pad if the lookup fails."""
+    try:
+        r = requests.get("https://ipinfo.io/json", timeout=timeout)
+        r.raise_for_status()
+        j = r.json()
+        lat, lon = (float(x) for x in j["loc"].split(","))
+        return dict(lat=lat, lon=lon, place=f"{j.get('city', '?')}, {j.get('region', '?')}", source="this device")
+    except Exception:
+        return dict(lat=PAD["lat"], lon=PAD["lon"], place="Three Oaks pad", source="default (lookup failed)")
+
+
+def elevation_m(lat: float, lon: float, timeout: float = 10.0) -> float:
+    """Ground elevation [m] at a point (Open-Meteo elevation API); the pad's if the lookup fails."""
+    try:
+        r = requests.get("https://api.open-meteo.com/v1/elevation", params=dict(latitude=lat, longitude=lon),
+                         timeout=timeout)
+        r.raise_for_status()
+        return float(r.json()["elevation"][0])
+    except Exception:
+        return PAD["elev_m"]
+
+
+def distance_km(lat1, lon1, lat2, lon2) -> float:
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    a = np.sin((p2 - p1) / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(np.radians(lon2 - lon1) / 2) ** 2
+    return float(2 * 6371.0 * np.arcsin(np.sqrt(a)))
+
+
+def live_weather(launch_utc=None, lat: float = PAD["lat"], lon: float = PAD["lon"],
+                 elev_m: float = PAD["elev_m"]):
+    """Launch-day pull: current surface obs and the HRRR forecast profile at (lat, lon) for launch_utc
+    (default: now)."""
     t = pd.Timestamp.now(tz="UTC") if launch_utc is None else _utc(launch_utc)
     obs = surface_obs(t, window_min=30)
     time.sleep(2)
-    return obs, hrrr_profile(t)
+    return obs, hrrr_profile(t, lat=lat, lon=lon, pad_elev_m=elev_m)
 
 
 PROFILE_HEIGHTS_M = (300, 600, 900, 1200)
@@ -348,14 +381,36 @@ def past_launch_weather(launches: pd.DataFrame, cache_dir="data/weather", refres
     return out
 
 
-def live_launch_weather(launch_time=None):
-    """2. Launch-day pull (default: now). Returns (surface obs, HRRR forecast profile), or (None, None)
-    with a message when there is no internet."""
+def typical_apogee_m(launches_path="data/launches.csv", default=1300.0) -> float:
+    """Median GPS apogee of past full-scale launches: the top of the layer for the average wind."""
     try:
-        return live_weather(launch_time)
+        L = pd.read_csv(launches_path)
+        return float(L.loc[L.vehicle == "fullscale", "apogee_gps_m"].median())
+    except Exception:
+        return default
+
+
+def live_launch_weather():
+    """2. Launch-day pull with no inputs: the time is this computer's clock, the place is this
+    computer's location. Returns a dict (where, obs, profile, inputs, go_no_go), or None when
+    there is no internet."""
+    t = pd.Timestamp.now(tz="UTC")
+    where = device_location()
+    where["elev_m"] = elevation_m(where["lat"], where["lon"])
+    where["time_utc"] = t.strftime("%Y-%m-%d %H:%M UTC")
+    where["km_to_KSBN"] = round(distance_km(where["lat"], where["lon"], STATIONS["KSBN"]["lat"],
+                                            STATIONS["KSBN"]["lon"]), 1)
+    print(f"{where['time_utc']} at {where['place']} ({where['lat']:.3f}, {where['lon']:.3f}), "
+          f"{where['elev_m']:.0f} m, {where['km_to_KSBN']} km from KSBN  [{where['source']}]")
+    if where["km_to_KSBN"] > 60:
+        print("note: you are far from KSBN/KMGC, so the surface readings may not match your site")
+    try:
+        obs, prof = live_weather(t, where["lat"], where["lon"], where["elev_m"])
     except Exception as e:
         print(f"no live weather: {type(e).__name__}")
-        return None, None
+        return None
+    inputs = {"flight_id": "LIVE", **weather_inputs(obs, prof, top_m=typical_apogee_m(), pad_elev_m=where["elev_m"])}
+    return dict(where=where, obs=obs, profile=prof, inputs=inputs, go_no_go=launch_go_no_go(obs))
 
 
 def build_weather_table(launches: pd.DataFrame, weather: dict, save_dir="results"):
@@ -381,7 +436,7 @@ def launch_go_no_go(obs: pd.DataFrame, max_wind_mph: float = 15.0) -> dict:
     """4. GO / NO-GO for one launch: worst wind or gust at either station under max_wind_mph,
     and no precipitation code at either station."""
     g = go_no_go_stations(obs, max_wind_mph)
-    return {"go": "GO" if g["go"] else "NO-GO", "worst_wind_mph": g["wind_mph"],
+    return {"go": "GO" if g["go"] else "NO-GO", "worst_wind_mph": float(g["wind_mph"]),
             "worst_station": g["worst_station"], "reasons": "; ".join(g["reasons"])}
 
 
@@ -390,18 +445,19 @@ def go_no_go_table(weather: dict) -> pd.DataFrame:
     return pd.DataFrame([{"flight_id": k, **launch_go_no_go(obs)} for k, (obs, _) in weather.items()])
 
 
-def launch_day_report(launch_time=None, planned_apogee_m: float = 1300.0, save_dir="results"):
-    """Everything for launch day in one call: clean weather row, wind profile and GO / NO-GO.
-    Saves live_weather.csv. Returns None when there is no internet."""
+def launch_day_report(live: dict | None = None, save_dir="results"):
+    """Everything for launch day in one call, no inputs: pulls live weather for now and here
+    (or uses a dict already returned by live_launch_weather), prints GO / NO-GO and saves
+    live_weather.csv. Returns the live dict, or None when there is no internet."""
     from pathlib import Path
-    obs, prof = live_launch_weather(launch_time)
-    if obs is None:
+    live = live_launch_weather() if live is None else live
+    if live is None:
         return None
-    row = {"flight_id": "LIVE", **weather_inputs(obs, prof, top_m=planned_apogee_m)}
-    verdict = launch_go_no_go(obs)
+    v = live["go_no_go"]
     if save_dir:
         Path(save_dir).mkdir(parents=True, exist_ok=True)
-        pd.DataFrame([{**row, **verdict}]).to_csv(Path(save_dir) / "live_weather.csv", index=False)
-    print(f"LAUNCH DAY {prof.attrs.get('valid')}: {verdict['go']} "
-          f"(worst wind {verdict['worst_wind_mph']} mph at {verdict['worst_station']}) {verdict['reasons']}")
-    return {"inputs": row, "profile": prof, "go_no_go": verdict, "obs": obs}
+        pd.DataFrame([{**live["where"], **live["inputs"], **v}]).to_csv(Path(save_dir) / "live_weather.csv",
+                                                                       index=False)
+    print(f"LAUNCH DAY {live['where']['time_utc']}: {v['go']} "
+          f"(worst wind {v['worst_wind_mph']} mph at {v['worst_station']}) {v['reasons']}")
+    return live

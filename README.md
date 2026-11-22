@@ -24,9 +24,9 @@ Open `Weather_Data.ipynb` with the `.venv` kernel and Run All. The first run dow
 | Function | Returns |
 |---|---|
 | `past_launch_weather(launches)` | surface obs + HRRR profile for every launch |
-| `live_launch_weather(time)` | the same for launch day |
+| `live_launch_weather()` | the same for launch day: time from this computer's clock, place from its internet location |
 | `weather_inputs(obs, profile, apogee_m)` | one clean row: temperature, pressure, humidity, density, wind (surface, by height, average) |
 | `launch_go_no_go(obs)` | GO / NO-GO against the limits (wind < 15 mph, no precipitation) |
-| `launch_day_report(time)` | all of the above for launch day in one call |
+| `launch_day_report()` | all of the above for launch day in one call, no inputs |
 
 The PINN work (apogee) is kept on the `pinn-coast-v1` branch.
