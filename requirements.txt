@@ -8,5 +8,7 @@ ipykernel
 
 # WeatherDataSources.ipynb also tests these sources
 herbie-data
+scikit-learn
 metpy
+boto3
 siphon
