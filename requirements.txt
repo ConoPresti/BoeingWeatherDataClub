@@ -1,0 +1,12 @@
+# Weather_Data.ipynb
+numpy
+pandas
+matplotlib
+requests
+openpyxl
+ipykernel
+
+# WeatherDataSources.ipynb also tests these sources
+herbie-data
+metpy
+siphon
